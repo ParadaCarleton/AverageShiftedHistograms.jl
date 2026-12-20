@@ -1,13 +1,14 @@
-mutable struct Ash{R <: AbstractRange, F <: Function}
+mutable struct Ash{R <: AbstractRange, F <: Function, W <: Real}
     density::Vector{Float64}    # ash estimate
     rng::R                      # range of x values
-    counts::Vector{Int}         # histogram estimate
+    counts::Vector{W}           # histogram estimate: the sum of the weights in each bin
     kernel::F                   # kernel function
     m::Int                      # smoothing parameter
     nobs::Int                   # number of observations
-    function Ash(rng::R, kernel::F, m::Int) where {R<:AbstractRange, F<:Function}
+    wout::W                     # sum of the weights that fell outside of `rng`
+    function Ash(rng::R, kernel::F, m::Int, ::Type{W} = Int) where {R<:AbstractRange, F<:Function, W<:Real}
         m > 0 || throw(ArgumentError("Smoothing parameter must be > 0"))
-        new{R, F}(zeros(Float64, length(rng)), rng, zeros(Int, length(rng)), kernel, m, 0)
+        new{R, F, W}(zeros(Float64, length(rng)), rng, zeros(W, length(rng)), kernel, m, 0, zero(W))
     end
 end
 function Base.show(io::IO, ::MIME"text/plain", o::Ash)
@@ -22,18 +23,26 @@ function Base.show(io::IO, ::MIME"text/plain", o::Ash)
     print(io, UnicodePlots.lineplot(x[inds], y[inds]; grid = false))
 end
 
-Base.push!(o::Ash, y::Real) = _histogram!(o::Ash, [y])
+Base.push!(o::Ash, y::Real) = _histogram!(o, (y,))
+Base.push!(o::Ash, y::Real, w::Real) = _histogram!(o, (y,), (w,))
 
-# add data to the histogram
-function _histogram!(o::Ash, y)
+# add data to the histogram, each observation with weight one
+_histogram!(o::Ash, y) = _histogram!(o, y, Iterators.repeated(true, length(y)))
+
+# add data to the histogram, observation `y[i]` with weight `w[i]`
+function _histogram!(o::Ash, y, w)
+    length(y) == length(w) || throw(DimensionMismatch("Got $(length(y)) observations and $(length(w)) weights"))
     b = length(o.rng)
     a = first(o.rng)
     δinv = inv(step(o.rng))
     c = o.counts
-    for yi in y
+    for (yi, wi) in zip(y, w)
+        wi >= 0 || throw(ArgumentError("Weights must be nonnegative.  Found: $wi"))
         ki = floor(Int, (yi - a) * δinv + 1.5)
         if 1 <= ki <= b
-            @inbounds c[ki] += 1
+            @inbounds c[ki] += wi
+        else
+            o.wout += wi
         end
     end
     o.nobs += length(y)
@@ -62,7 +71,14 @@ end
 # Univariate Ash
     ash(x; kw...)
 
-Fit an average shifted histogram to data `x`.  Keyword options are:
+Fit an average shifted histogram to data `x`.
+
+    ash(x, w::AbstractWeights; kw...)
+
+Fit a weighted average shifted histogram: observation `x[i]` counts with the nonnegative weight `w[i]`
+(e.g. `ash(x, weights(w))`, using `StatsBase.weights`).
+
+Keyword options are:
 
 - `rng`    : values over which the density will be estimated
 - `m`      : Number of adjacent histograms to smooth over
@@ -80,11 +96,12 @@ Fit a bivariate averaged shifted histogram to data vectors `x` and `y`.  Keyword
 - `kernely` : kernel in y direction
 
 # Mutating an Ash object
-Ash objectes can be updated with new data, smoothing parameter(s), or kernel(s).  They cannot, however, change the ranges over which the density is estimated.  It is therefore suggested to err on the side of caution when choosing data endpoints.
+Ash objectes can be updated with new data (and weights, for univariates), smoothing parameter(s), or kernel(s).  They cannot, however, change the ranges over which the density is estimated.  It is therefore suggested to err on the side of caution when choosing data endpoints.
 
     # univariate
     ash!(obj; kw...)
-    ash!(obj, newx, kw...)
+    ash!(obj, newx; kw...)
+    ash!(obj, newx, w::AbstractWeights; kw...)
 
     # bivariate
     ash!(obj; kw...)
@@ -96,13 +113,19 @@ function ash(x; nbin=500, rng::AbstractRange = extendrange(x, nbin), m = ceil(In
     _histogram!(o, x)
     _ash!(o)
 end
+function ash(x, w::AbstractWeights; nbin=500, rng::AbstractRange = extendrange(x, nbin), m = ceil(Int, length(rng)/100), kernel = Kernels.biweight)
+    o = Ash(rng, kernel, m, eltype(w))
+    _histogram!(o, x, w)
+    _ash!(o)
+end
 
 
 """
     ash!(o::Ash; kw...)
     ash!(o::Ash, newdata; kw...)
+    ash!(o::Ash, newdata, w::AbstractWeights; kw...)
 
-Update an Ash estimate with new data, smoothing parameter (keyword `m`), or kernel (keyword `kernel`):
+Update an Ash estimate with new data (optionally weighted), smoothing parameter (keyword `m`), or kernel (keyword `kernel`):
 """
 function ash!(o::Ash; m = o.m, kernel = o.kernel)
     o.m = m
@@ -115,6 +138,12 @@ function ash!(o::Ash, y; m = o.m, kernel = o.kernel)
     _histogram!(o, y)
     _ash!(o)
 end
+function ash!(o::Ash, y, w::AbstractWeights; m = o.m, kernel = o.kernel)
+    o.m = m
+    o.kernel = kernel
+    _histogram!(o, y, w)
+    _ash!(o)
+end
 
 function Base.merge!(o::Ash, o2::Ash)
     o.kernel == o2.kernel || error("Merge failed.  Ash objects use different kernels.")
@@ -123,6 +152,7 @@ function Base.merge!(o::Ash, o2::Ash)
         o.counts[j] += o2.counts[j]
     end
     o.nobs += o2.nobs
+    o.wout += o2.wout
     _ash!(o)
 end
 Base.merge(o::Ash, o2::Ash) = merge!(copy(o), o2)
@@ -138,15 +168,19 @@ xy(o::Ash) = o.rng, o.density
 "return the number of observations"
 nobs(o::Ash) = o.nobs
 
-"return the number of observations that fell outside of the histogram range"
-nout(o::Ash) = nobs(o) - sum(o.counts)
+"return the number of observations (for a weighted Ash, the sum of their weights) that fell outside of the histogram range"
+nout(o::Ash) = o.wout
 
 "return the histogram values as a density (integrates to 1)"
-histdensity(o::Ash) = o.counts ./ nobs(o) ./ step(o.rng)
+histdensity(o::Ash) = o.counts ./ (sum(o.counts) + o.wout) ./ step(o.rng)
 
-Statistics.mean(o::Ash) = mean(o.rng, fweights(o.counts))
-Statistics.var(o::Ash) = var(o.rng, fweights(o.counts); corrected=true)
-Statistics.quantile(o::Ash, p = [0, .25, .5, .75, 1]) = quantile(o.rng, fweights(o.counts), p)
+# integer counts are frequencies; any other counts are sums of weights
+_binweights(counts::AbstractVector{<:Integer}) = fweights(counts)
+_binweights(counts::AbstractVector) = aweights(counts)
+
+Statistics.mean(o::Ash) = mean(o.rng, _binweights(o.counts))
+Statistics.var(o::Ash) = var(o.rng, _binweights(o.counts); corrected=true)
+Statistics.quantile(o::Ash, p = [0, .25, .5, .75, 1]) = quantile(o.rng, _binweights(o.counts), p)
 Statistics.std(o::Ash) = sqrt(var(o))
 
 function Base.extrema(o::Ash)

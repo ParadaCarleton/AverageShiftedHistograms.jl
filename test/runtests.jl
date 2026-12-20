@@ -107,4 +107,69 @@ end
     xyz(o)
 end
 
+@testset "Weighted Ash" begin
+    x = randn(10_000)
+    w = rand(10_000)
+    rng = -7:.01:7
+
+    # unit weights give the unweighted estimate
+    o = ash(x; rng = rng)
+    for f in (weights, aweights, fweights, pweights)
+        o1 = ash(x, f(ones(Int, length(x))); rng = rng)
+        @test o1 == o
+    end
+    @test ash(x, weights(ones(length(x))); rng = rng).density ≈ o.density
+
+    # the weighted histogram is correct
+    ow = ash(x, weights(w); rng = rng)
+    h = fit(Histogram, x, weights(w), (-7:.01:7.01) .- .005; closed = :left)
+    @test ow.counts ≈ h.weights
+    @test eltype(ow.counts) == Float64
+    @test nobs(ow) == length(x)
+    @test sum(ow.density) * step(rng) ≈ 1
+
+    # only relative weights matter to the density
+    @test ash(x, weights(3 .* w); rng = rng).density ≈ ow.density
+
+    # integer weights act as repeated observations
+    y = randn(200)
+    k = rand(0:4, 200)
+    @test ash(y, fweights(k); rng = -5:.1:5).density ≈ ash(inverse_rle(y, k); rng = -5:.1:5).density
+    @test ash(y, fweights(k); rng = -5:.1:5).counts == ash(inverse_rle(y, k); rng = -5:.1:5).counts
+
+    # summary statistics use the weights
+    for (f, g) in [(mean, mean), (var, (x, w) -> var(x, w; corrected = true)), (o -> quantile(o, .4), (x, w) -> quantile(x, w, .4))]
+        @test f(ow) ≈ g(x, aweights(w)) atol = .1
+    end
+
+    # weight outside of the range
+    o = ash([0.0, 0.5, 10.0], weights([1.0, 2.0, 4.5]); rng = -1:.1:1)
+    @test nout(o) == 4.5
+    @test nobs(o) == 3
+    @test sum(o.counts) == 3
+    @test sum(AverageShiftedHistograms.histdensity(o)) * step(o.rng) ≈ 3 / 7.5
+    @test nout(ash([0.0, 10.0]; rng = -1:.1:1)) == 1
+
+    # updating, merging, and push! with weights
+    y2, w2 = randn(100), rand(100)
+    a = ash(y, weights(Float64.(k)); rng = -5:.1:5)
+    ash!(a, y2, weights(w2))
+    a2 = ash(vcat(y, y2), weights(vcat(k, w2)); rng = -5:.1:5)
+    @test a.counts ≈ a2.counts
+    @test a.density ≈ a2.density
+    @test nobs(a) == 300
+    a3 = merge(ash(y, weights(Float64.(k)); rng = -5:.1:5), ash(y2, weights(w2); rng = -5:.1:5))
+    @test a3.counts ≈ a2.counts
+    @test a3.density ≈ a2.density
+    a4 = ash([y2[1]], weights([w2[1]]); rng = -5:.1:5)
+    for i in 2:length(y2)
+        push!(a4, y2[i], w2[i])
+    end
+    ash!(a4)
+    @test a4 == ash(y2, weights(w2); rng = -5:.1:5)
+
+    @test_throws ArgumentError ash(y2, weights(-w2); rng = -5:.1:5)
+    @test_throws DimensionMismatch ash(y2, weights(w2[1:10]); rng = -5:.1:5)
+end
+
 end #module
